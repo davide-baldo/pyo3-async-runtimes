@@ -27,7 +27,6 @@ use crate::{
 use futures::channel::oneshot;
 #[cfg(feature = "unstable-streams")]
 use futures::{channel::mpsc, SinkExt};
-#[cfg(feature = "unstable-streams")]
 use once_cell::sync::OnceCell;
 use pin_project_lite::pin_project;
 use pyo3::prelude::*;
@@ -586,7 +585,7 @@ pub fn future_into_py_with_locals<R, F, T>(
 where
     R: Runtime + ContextExt,
     F: Future<Output = PyResult<T>> + Send + 'static,
-    T: for<'py> IntoPyObject<'py>,
+    T: for<'py> IntoPyObject<'py> + Send + 'static,
 {
     let (cancel_tx, cancel_rx) = oneshot::channel();
 
@@ -601,17 +600,16 @@ where
     let future_tx1 = PyObject::from(py_fut.clone());
     let future_tx2 = future_tx1.clone_ref(py);
 
+    let (locals2, locals2_ref) =
+        Python::with_gil(|py| (locals.clone_ref(py), locals.clone_ref(py)));
+
     R::spawn(async move {
-        let locals2 = Python::with_gil(|py| locals.clone_ref(py));
-
+        // spawn a subtask to catch panics
         if let Err(e) = R::spawn(async move {
-            let result = R::scope(
-                Python::with_gil(|py| locals2.clone_ref(py)),
-                Cancellable::new_with_cancel_rx(fut, cancel_rx),
-            )
-            .await;
+            let result =
+                R::scope(locals2_ref, Cancellable::new_with_cancel_rx(fut, cancel_rx)).await;
 
-            Python::with_gil(move |py| {
+            future_queue(move |py| {
                 if cancelled(future_tx1.bind(py))
                     .map_err(dump_err(py))
                     .unwrap_or(false)
@@ -657,6 +655,42 @@ where
     });
 
     Ok(py_fut)
+}
+
+type OnceFunction = Box<dyn FnOnce(Python<'_>) + Send + 'static>;
+static FUTURE_QUEUE: OnceCell<std::sync::mpsc::Sender<OnceFunction>> = OnceCell::new();
+
+fn future_queue(function: impl FnOnce(Python<'_>) + Send + 'static) {
+    let tx = FUTURE_QUEUE.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel();
+
+        std::thread::spawn(move || {
+            loop {
+                // wait without the GIL
+                let mut next = Some(rx.recv().expect("failed to receive"));
+
+                // once the GIL is acquired, run all the queue without releasing it
+                Python::with_gil(|py| loop {
+                    let next: OnceFunction = match next.take() {
+                        Some(next) => next,
+                        None => match rx.try_recv() {
+                            Ok(next) => next,
+                            Err(_) => {
+                                break;
+                            }
+                        },
+                    };
+
+                    next(py);
+                });
+            }
+        });
+
+        tx
+    });
+
+    tx.send(Box::new(function))
+        .expect("failed to send to future queue");
 }
 
 fn get_panic_message(any: &dyn std::any::Any) -> &str {
@@ -852,7 +886,7 @@ pub fn future_into_py<R, F, T>(py: Python, fut: F) -> PyResult<Bound<PyAny>>
 where
     R: Runtime + ContextExt,
     F: Future<Output = PyResult<T>> + Send + 'static,
-    T: for<'py> IntoPyObject<'py>,
+    T: for<'py> IntoPyObject<'py> + Send + 'static,
 {
     future_into_py_with_locals::<R, F, T>(py, get_current_locals::<R>(py)?, fut)
 }
